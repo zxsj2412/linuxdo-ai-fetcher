@@ -17,6 +17,8 @@ import random
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from typing import Any, Optional
@@ -217,6 +219,26 @@ def fetch_body(session: cf_requests.Session, topic_id: int, max_chars: int, fall
     return {"topic_id": topic_id, "body": "", "source": "", "error": "无法抓取正文（可能需登录或触发CF）"}
 
 
+def post_json(url: str, payload: dict[str, Any], timeout: int = 90) -> tuple[int, str]:
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body_bytes,
+        headers={
+            "X-Ingest-Token": INGEST_TOKEN,
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "linuxdo-ai-fetcher/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return int(exc.code), err_body
+
+
 def main() -> None:
     if not MONITOR_URL or not INGEST_TOKEN:
         print("ERROR: 请在 GitHub Repository Secrets 中配置 MONITOR_URL 和 INGEST_TOKEN", file=sys.stderr)
@@ -224,50 +246,48 @@ def main() -> None:
 
     with cf_requests.Session(impersonate="chrome") as session:
         topics, method = fetch_topics(session)
-        print(f"[阶段1] 通过 {method} 成功抓取 {len(topics)} 条福利羊毛标题")
+        print(f"[阶段1] 通过 {method} 成功抓取 {len(topics)} 条福利羊毛标题", flush=True)
 
         snippet_map = {t["topic_id"]: t.get("rss_snippet", "") for t in topics}
 
         # 上报标题列表到腾讯云，由腾讯云执行去重 + 规则 + DeepSeek 批量初筛
-        resp1 = session.post(
+        status1, text1 = post_json(
             f"{MONITOR_URL}/api/ingest/titles",
-            headers={"X-Ingest-Token": INGEST_TOKEN, "Content-Type": "application/json"},
-            json={"fetch_method": method, "topics": topics},
-            timeout=60,
+            {"fetch_method": method, "topics": topics},
+            timeout=90,
         )
-        if resp1.status_code != 200:
-            print(f"ERROR: 上报标题失败 HTTP {resp1.status_code}: {resp1.text}", file=sys.stderr)
+        if status1 != 200:
+            print(f"ERROR: 上报标题失败 HTTP {status1}: {text1}", file=sys.stderr)
             sys.exit(1)
 
-        data1 = resp1.json().get("data") or {}
-        print(f"[阶段1结果] {data1.get('message')}")
+        data1 = json.loads(text1).get("data") or {}
+        print(f"[阶段1结果] {data1.get('message')}", flush=True)
         need_ids: list[int] = data1.get("need_body_ids") or []
         log_id = data1.get("log_id")
         max_chars = int(data1.get("max_content_chars") or 2200)
 
         if not need_ids:
-            print("[完成] 无高价值候选需读正文，本轮零正文抓取结束。")
+            print("[完成] 无高价值候选需读正文，本轮零正文抓取结束。", flush=True)
             return
 
-        print(f"[阶段2] 仅拉取 {len(need_ids)} 条高价值候选正文: {need_ids}")
+        print(f"[阶段2] 仅拉取 {len(need_ids)} 条高价值候选正文: {need_ids}", flush=True)
         bodies = []
         for idx, tid in enumerate(need_ids):
             if idx > 0:
                 time.sleep(random.uniform(0.8, 1.6))
             bodies.append(fetch_body(session, int(tid), max_chars=max_chars, fallback=snippet_map.get(int(tid), "")))
 
-        resp2 = session.post(
+        status2, text2 = post_json(
             f"{MONITOR_URL}/api/ingest/bodies",
-            headers={"X-Ingest-Token": INGEST_TOKEN, "Content-Type": "application/json"},
-            json={"log_id": log_id, "bodies": bodies},
+            {"log_id": log_id, "bodies": bodies},
             timeout=120,
         )
-        if resp2.status_code != 200:
-            print(f"ERROR: 上报正文失败 HTTP {resp2.status_code}: {resp2.text}", file=sys.stderr)
+        if status2 != 200:
+            print(f"ERROR: 上报正文失败 HTTP {status2}: {text2}", file=sys.stderr)
             sys.exit(1)
 
-        data2 = resp2.json().get("data") or {}
-        print(f"[阶段2结果] {data2.get('message')}")
+        data2 = json.loads(text2).get("data") or {}
+        print(f"[阶段2结果] {data2.get('message')}", flush=True)
 
 
 if __name__ == "__main__":
